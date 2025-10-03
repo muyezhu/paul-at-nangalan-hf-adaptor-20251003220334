@@ -21,16 +21,40 @@ const (
 )
 
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string      `json:"role"`
+	Content   string      `json:"content"`
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+}
+
+type ToolCall struct {
+	Type     string       `json:"type"`
+	Function ToolFunction `json:"function"`
+}
+
+type ToolFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 type AIRequest struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`
+	Tools    []Tool    `json:"tools,omitempty"`
+}
+
+type AIFunction func(params map[string]any, hiddenParams map[string]any) (string, error)
+
+type Tool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Parameters  any    `json:"parameters"`
+	} `json:"function"`
 }
 
 type ExtractResponse func(closer io.ReadCloser) (string, error)
+
 type Adaptor struct {
 	apiURL       string
 	apiKey       string
@@ -39,6 +63,8 @@ type Adaptor struct {
 	client       *http.Client
 	extractresp  ExtractResponse
 	maxretries   int
+	functions    map[string]AIFunction
+	tools        []Tool
 }
 
 /*
@@ -57,11 +83,18 @@ func NewAdaptor(apiurl, apikey, model string, baseinstructions string,
 		model:        model,
 		baseinstruct: baseinstructions,
 		maxretries:   maxretries,
+		functions:    make(map[string]AIFunction),
+		tools:        make([]Tool, 0),
 	}
 	if extractresp == nil {
 		ad.extractresp = ad.RawExtracter
 	}
 	return ad
+}
+
+func (c *Adaptor) RegisterFunction(tool Tool, function AIFunction) {
+	c.tools = append(c.tools, tool)
+	c.functions[tool.Function.Name] = function
 }
 
 func (c *Adaptor) sendWithRetry(reqData any) (*http.Response, error) {
@@ -106,12 +139,11 @@ func (c *Adaptor) sendWithRetry(reqData any) (*http.Response, error) {
 	return nil, fmt.Errorf("Num retries exceeded")
 }
 
-func (c *Adaptor) SendRequest(message string) (string, error) {
-	return c.SendRequestWithHistory(message, []Message{})
+func (c *Adaptor) SendRequest(message string, hiddenParams map[string]any) (string, error) {
+	return c.SendRequestWithHistory(message, []Message{}, hiddenParams)
 }
 
-func (c *Adaptor) SendRequestWithHistory(message string, history []Message) (string, error) {
-
+func (c *Adaptor) SendRequestWithHistory(message string, history []Message, hiddenParams map[string]any) (string, error) {
 	messages := make([]Message, 0, len(history)+2)
 
 	messages = append(messages, Message{
@@ -121,9 +153,13 @@ func (c *Adaptor) SendRequestWithHistory(message string, history []Message) (str
 	messages = append(messages, Message{
 		Role: string(ROLE_USER), Content: html.UnescapeString(message),
 	})
+
 	reqData := AIRequest{
 		Model:    c.model,
 		Messages: messages,
+	}
+	if len(c.tools) > 0 {
+		reqData.Tools = c.tools
 	}
 
 	resp, err := c.sendWithRetry(reqData)
@@ -133,7 +169,27 @@ func (c *Adaptor) SendRequestWithHistory(message string, history []Message) (str
 	}
 	defer resp.Body.Close()
 
-	return c.extractresp(resp.Body)
+	/// Tee the body so we can read it twice
+	bodyBytes, err := io.ReadAll(resp.Body)
+	handlers.PanicOnError(err)
+	resp.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+
+	// Attempt to handle as a tool call first
+	var toolCallResp Response
+	if err := json.Unmarshal(bodyBytes, &toolCallResp); err == nil {
+		if len(toolCallResp.Choices) > 0 && len(toolCallResp.Choices[0].Message.ToolCalls) > 0 {
+			toolCall := toolCallResp.Choices[0].Message.ToolCalls[0]
+			if function, ok := c.functions[toolCall.Function.Name]; ok {
+				var params map[string]any
+				err := json.Unmarshal([]byte(toolCall.Function.Arguments), &params)
+				handlers.PanicOnError(err)
+				return function(params, hiddenParams)
+			}
+		}
+	}
+
+	// Fallback to the original extractor
+	return c.extractresp(io.NopCloser(bytes.NewBuffer(bodyBytes)))
 }
 
 type Response struct {
@@ -144,10 +200,7 @@ type Response struct {
 	SystemFingerprint string `json:"system_fingerprint"`
 	Choices           []struct {
 		Index   int `json:"index"`
-		Message struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		} `json:"message"`
+		Message Message `json:"message"`
 		Logprobs     interface{} `json:"logprobs"`
 		FinishReason string      `json:"finish_reason"`
 	} `json:"choices"`
@@ -158,18 +211,25 @@ type Response struct {
 	} `json:"usage"`
 }
 
-// // Extract the content field from the first message _only_
+// Extract the content field from the first message _only_
 func OpenAIJsonExtractor(reader io.ReadCloser) (string, error) {
-	dec := json.NewDecoder(reader)
-	resp := Response{}
-	err := dec.Decode(&resp)
-	if err != nil {
-		return "", err
+	var resp Response
+	if err := json.NewDecoder(reader).Decode(&resp); err != nil {
+		return "", fmt.Errorf("failed to decode response: %w", err)
 	}
-	if len(resp.Choices) > 0 {
+
+	if len(resp.Choices) > 0 && resp.Choices[0].Message.Content != "" {
 		return resp.Choices[0].Message.Content, nil
 	}
-	return "", nil
+
+	// If there's no direct content, it might be a tool call that wasn't handled
+	// upstream, so we should indicate that something was returned but not in the
+	// expected text format.
+	if len(resp.Choices) > 0 && len(resp.Choices[0].Message.ToolCalls) > 0 {
+		return "", fmt.Errorf("unhandled tool call in response")
+	}
+
+	return "", fmt.Errorf("no content found in response")
 }
 
 func (c *Adaptor) RawExtracter(reader io.ReadCloser) (string, error) {
