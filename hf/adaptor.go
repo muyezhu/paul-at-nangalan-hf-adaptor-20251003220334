@@ -3,12 +3,14 @@ package hf
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/paul-at-nangalan/errorhandler/handlers"
 	"html"
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -28,18 +30,41 @@ type Message struct {
 type AIRequest struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`
+	Tools    []Tool    `json:"tools,omitempty"`
 }
 
 type ExtractResponse func(closer io.ReadCloser) (string, error)
 type Adaptor struct {
-	apiURL       string
-	apiKey       string
-	model        string
-	baseinstruct string
-	client       *http.Client
-	extractresp  ExtractResponse
-	maxretries   int
+	apiURL        string
+	apiKey        string
+	model         string
+	baseinstruct  string
+	client        *http.Client
+	extractresp   ExtractResponse
+	maxretries    int
+	functions     map[string]registeredFunction
+	functionOrder []string
 }
+
+type Tool struct {
+	Type        string         `json:"type"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+type registeredFunction struct {
+	definition Tool
+	handler    FunctionHandler
+}
+
+type FunctionDefinition struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+}
+
+type FunctionHandler func(params map[string]any, hidden map[string]any) (string, error)
 
 /*
 * extractresp can be nil, in which case the default extractor function (which simply extracts everything to a string)
@@ -57,11 +82,49 @@ func NewAdaptor(apiurl, apikey, model string, baseinstructions string,
 		model:        model,
 		baseinstruct: baseinstructions,
 		maxretries:   maxretries,
+		functions:    make(map[string]registeredFunction),
 	}
 	if extractresp == nil {
 		ad.extractresp = ad.RawExtracter
 	}
 	return ad
+}
+
+// RegisterFunction adds a callable function that can be invoked by the AI model via a
+// tool call. The function definition is sent to the model, while the handler is executed
+// locally when the model triggers the function. The handler receives a map of arguments
+// provided by the model and a hidden map supplied by the caller for each request.
+func (c *Adaptor) RegisterFunction(def FunctionDefinition, handler FunctionHandler) error {
+	if strings.TrimSpace(def.Name) == "" {
+		return errors.New("function name must be provided")
+	}
+	if handler == nil {
+		return errors.New("function handler must be provided")
+	}
+
+	if c.functions == nil {
+		c.functions = make(map[string]registeredFunction)
+	}
+
+	if _, exists := c.functions[def.Name]; !exists {
+		c.functionOrder = append(c.functionOrder, def.Name)
+	}
+
+	definition := Tool{
+		Type:        "function",
+		Name:        def.Name,
+		Description: def.Description,
+	}
+	if def.Parameters != nil {
+		definition.Parameters = cloneMap(def.Parameters)
+	}
+
+	c.functions[def.Name] = registeredFunction{
+		definition: definition,
+		handler:    handler,
+	}
+
+	return nil
 }
 
 func (c *Adaptor) sendWithRetry(reqData any) (*http.Response, error) {
@@ -107,10 +170,18 @@ func (c *Adaptor) sendWithRetry(reqData any) (*http.Response, error) {
 }
 
 func (c *Adaptor) SendRequest(message string) (string, error) {
-	return c.SendRequestWithHistory(message, []Message{})
+	return c.SendRequestWithHistoryAndHidden(message, []Message{}, nil)
 }
 
 func (c *Adaptor) SendRequestWithHistory(message string, history []Message) (string, error) {
+	return c.SendRequestWithHistoryAndHidden(message, history, nil)
+}
+
+// SendRequestWithHistoryAndHidden sends a request to the model, optionally providing
+// additional hidden parameters that will be forwarded to any function handlers invoked
+// by the model.
+func (c *Adaptor) SendRequestWithHistoryAndHidden(message string, history []Message,
+	hidden map[string]any) (string, error) {
 
 	messages := make([]Message, 0, len(history)+2)
 
@@ -126,6 +197,10 @@ func (c *Adaptor) SendRequestWithHistory(message string, history []Message) (str
 		Messages: messages,
 	}
 
+	if len(c.functionOrder) > 0 {
+		reqData.Tools = c.registeredTools()
+	}
+
 	resp, err := c.sendWithRetry(reqData)
 	handlers.PanicOnError(err)
 	if resp == nil || resp.Body == nil {
@@ -133,7 +208,194 @@ func (c *Adaptor) SendRequestWithHistory(message string, history []Message) (str
 	}
 	defer resp.Body.Close()
 
-	return c.extractresp(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+
+	if len(data) == 0 {
+		return "", nil
+	}
+
+	if len(c.functionOrder) > 0 {
+		call, err := extractFunctionCall(data)
+		if err != nil {
+			return "", err
+		}
+		if call != nil {
+			handler, ok := c.functions[call.Name]
+			if !ok {
+				return "", fmt.Errorf("no handler registered for function %s", call.Name)
+			}
+			return handler.handler(call.Arguments, hidden)
+		}
+	}
+
+	return c.extractresp(io.NopCloser(bytes.NewReader(data)))
+}
+
+func (c *Adaptor) registeredTools() []Tool {
+	if len(c.functionOrder) == 0 {
+		return nil
+	}
+
+	tools := make([]Tool, 0, len(c.functionOrder))
+	for _, name := range c.functionOrder {
+		if fn, ok := c.functions[name]; ok {
+			tool := fn.definition
+			if tool.Parameters != nil {
+				tool.Parameters = cloneMap(tool.Parameters)
+			}
+			tools = append(tools, tool)
+		}
+	}
+	return tools
+}
+
+type functionCallPayload struct {
+	Name      string
+	Arguments map[string]any
+}
+
+func extractFunctionCall(data []byte) (*functionCallPayload, error) {
+	var payload any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		return nil, err
+	}
+
+	return findFunctionCall(payload)
+}
+
+func findFunctionCall(value any) (*functionCallPayload, error) {
+	switch typed := value.(type) {
+	case map[string]any:
+		if fcRaw, ok := typed["function_call"]; ok {
+			if fcMap, ok := fcRaw.(map[string]any); ok {
+				return buildFunctionCall(fcMap)
+			}
+		}
+
+		if toolCallsRaw, ok := typed["tool_calls"]; ok {
+			if arr, ok := toolCallsRaw.([]any); ok {
+				for _, item := range arr {
+					fc, err := findFunctionCall(item)
+					if err != nil {
+						return nil, err
+					}
+					if fc != nil {
+						return fc, nil
+					}
+				}
+			}
+		}
+
+		if typ, ok := typed["type"].(string); ok {
+			switch typ {
+			case "function_call":
+				return buildFunctionCall(typed)
+			case "function":
+				if fnRaw, ok := typed["function"].(map[string]any); ok {
+					return buildFunctionCall(fnRaw)
+				}
+			}
+		}
+
+		if fnRaw, ok := typed["function"].(map[string]any); ok {
+			if fn, err := buildFunctionCall(fnRaw); err != nil {
+				return nil, err
+			} else if fn != nil {
+				return fn, nil
+			}
+		}
+
+		for _, v := range typed {
+			fc, err := findFunctionCall(v)
+			if err != nil {
+				return nil, err
+			}
+			if fc != nil {
+				return fc, nil
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			fc, err := findFunctionCall(item)
+			if err != nil {
+				return nil, err
+			}
+			if fc != nil {
+				return fc, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func buildFunctionCall(data map[string]any) (*functionCallPayload, error) {
+	if data == nil {
+		return nil, nil
+	}
+
+	name, _ := data["name"].(string)
+	if strings.TrimSpace(name) == "" {
+		return nil, nil
+	}
+
+	arguments := map[string]any{}
+	if argsRaw, ok := data["arguments"]; ok {
+		switch typed := argsRaw.(type) {
+		case string:
+			parsed, err := parseArgumentString(typed)
+			if err != nil {
+				return nil, err
+			}
+			arguments = parsed
+		case map[string]any:
+			arguments = typed
+		default:
+			bytesArgs, err := json.Marshal(typed)
+			if err != nil {
+				return nil, err
+			}
+			parsed, err := parseArgumentString(string(bytesArgs))
+			if err != nil {
+				return nil, err
+			}
+			arguments = parsed
+		}
+	}
+
+	return &functionCallPayload{
+		Name:      name,
+		Arguments: arguments,
+	}, nil
+}
+
+func parseArgumentString(input string) (map[string]any, error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
+		return map[string]any{}, nil
+	}
+
+	result := map[string]any{}
+	if err := json.Unmarshal([]byte(trimmed), &result); err != nil {
+		return nil, fmt.Errorf("unable to parse function arguments: %w", err)
+	}
+	return result, nil
+}
+
+func cloneMap(input map[string]any) map[string]any {
+	if input == nil {
+		return nil
+	}
+
+	cloned := make(map[string]any, len(input))
+	for k, v := range input {
+		cloned[k] = v
+	}
+	return cloned
 }
 
 type Response struct {
